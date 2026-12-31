@@ -7,7 +7,7 @@ from dotenv import load_dotenv
 from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo import ReturnDocument
 from pyrogram import Client, enums, filters, idle
-from pyrogram.errors import FloodWait, MessageNotModified
+from pyrogram.errors import FloodWait, MessageNotModified, QueryIdInvalid
 from pyrogram.types import InlineKeyboardMarkup as Markup, InlineKeyboardButton as Btn
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
@@ -54,6 +54,14 @@ async def tg(fn, *a, **k):
             return await fn(*a, **k)
         except FloodWait as e:
             await asyncio.sleep(e.value + 1)
+
+
+async def ack(q, *a, **k):
+    # Telegram rejects answers to old/duplicate button taps; that must not stop the flow
+    try:
+        await q.answer(*a, **k)
+    except QueryIdInvalid:
+        pass
 
 
 async def show(msg, text, kb=None):
@@ -147,7 +155,10 @@ async def eta_map():
 
 # ---------- ffmpeg ----------
 def ff(*args):
-    return subprocess.run(args, check=True, capture_output=True, text=True).stdout
+    try:
+        return subprocess.run(args, check=True, capture_output=True, text=True).stdout
+    except subprocess.CalledProcessError as e:
+        raise RuntimeError(f"{args[0]} failed: {(e.stderr or '')[-300:]}")
 
 
 def cut(src, folder, length, vertical):
@@ -163,6 +174,8 @@ def cut(src, folder, length, vertical):
         cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
                 "-c:a", "aac", "-movflags", "+faststart", out]
         ff(*cmd)
+        if not os.path.exists(out) or os.path.getsize(out) == 0:
+            raise RuntimeError("ffmpeg produced an empty clip")
         paths.append(out)
         start += length
     return paths
@@ -193,7 +206,7 @@ async def got_video(_, m):
 @app.on_callback_query(filters.regex(r"^m:") & allowed)
 async def pick_mode(_, q):
     _, mid, mode = q.data.split(":")
-    await q.answer()
+    await ack(q, )
     if mode == "menu":
         return await show(q.message, "Choose clip length:", length_kb(mid))
     av = available()
@@ -213,14 +226,14 @@ async def gap_screen(msg, mid, mode, plat):
 @app.on_callback_query(filters.regex(r"^p:") & allowed)
 async def pick_platform(_, q):
     _, mid, mode, plat = q.data.split(":")
-    await q.answer()
+    await ack(q, )
     await gap_screen(q.message, mid, mode, plat)
 
 
 @app.on_callback_query(filters.regex(r"^i:") & allowed)
 async def pick_gap(_, q):
     _, mid, mode, plat, minutes = q.data.split(":")
-    await q.answer()
+    await ack(q, )
     chat = q.message.chat.id
     if chat in flow or chat in cutting:
         return
@@ -230,6 +243,31 @@ async def pick_gap(_, q):
 
 
 # ---------- step 4: cut / download, then ask captions ----------
+async def fetch(chat, mid, dest, status):
+    last = [0.0]
+
+    async def progress(cur, total):
+        if time.time() - last[0] > 3:
+            last[0] = time.time()
+            pct = f" {cur * 100 // total}%" if total else ""
+            try:
+                await status.edit_text(f"Downloading...{pct}")
+            except Exception:
+                pass
+
+    for _ in range(3):
+        msg = await app.get_messages(chat, mid)
+        try:
+            path = await asyncio.wait_for(
+                tg(app.download_media, msg, file_name=dest, progress=progress), 180)
+        except asyncio.TimeoutError:
+            path = None
+        if path and os.path.exists(path) and os.path.getsize(path) > 0:
+            return path
+        await asyncio.sleep(3)
+    raise RuntimeError("Telegram download failed or timed out. Send the video again.")
+
+
 async def run_job(chat, status, mid, mode, plat, minutes):
     platforms = ["yt", "ig"] if plat == "both" else [plat]
     try:
@@ -238,7 +276,7 @@ async def run_job(chat, status, mid, mode, plat, minutes):
             folder = os.path.abspath(f"work/{job}")
             os.makedirs(folder, exist_ok=True)
             await status.edit_text("Downloading...")
-            src = await (await app.get_messages(chat, mid)).download(f"{folder}/source.mp4")
+            src = await fetch(chat, mid, os.path.join(folder, "source.mp4"), status)
             if mode == "asis":
                 paths = [src]
             else:
@@ -313,9 +351,9 @@ async def flow_buttons(_, q):
     chat = q.message.chat.id
     cid = int(cid)
     if cur_id(chat) != cid:
-        return await q.answer("Already handled.", show_alert=True)
+        return await ack(q, "Already handled.", show_alert=True)
     f = flow[chat]
-    await q.answer()
+    await ack(q, )
     if kind == "fs":
         f["i"] += 1
         await ask_next(chat)
@@ -411,13 +449,13 @@ async def edit_buttons(_, q):
     chat = q.message.chat.id
     c = await clips.find_one({"_id": cid})
     if not c:
-        await q.answer("Gone (already uploaded or deleted).", show_alert=True)
+        await ack(q, "Gone (already uploaded or deleted).", show_alert=True)
         return await show(q.message, f"#{cid} no longer exists.")
     if c["status"] == "uploading" and act != "back":
-        return await q.answer("Uploading right now, try again in a minute.", show_alert=True)
+        return await ack(q, "Uploading right now, try again in a minute.", show_alert=True)
     if act == "top" and c["status"] != "queued":
-        return await q.answer("Only queued clips can be moved.", show_alert=True)
-    await q.answer()
+        return await ack(q, "Only queued clips can be moved.", show_alert=True)
+    await ack(q, )
     if act == "back":
         await show_card(q.message, cid)
     elif act == "cap":
@@ -457,8 +495,8 @@ async def edit_apply(_, q):
     cid = int(cid)
     c = await clips.find_one({"_id": cid})
     if not c or c["status"] == "uploading":
-        return await q.answer("Not available right now.", show_alert=True)
-    await q.answer()
+        return await ack(q, "Not available right now.", show_alert=True)
+    await ack(q, )
     if kind == "dd":
         await drop(c)
         return await show(q.message, f"🗑 #{cid} deleted.")
